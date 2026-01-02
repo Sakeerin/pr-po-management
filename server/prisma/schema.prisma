@@ -1,0 +1,144 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id        String   @id @default(uuid())
+  email     String   @unique
+  password  String
+  name      String
+  role      String   @default("EMPLOYEE") // UserRole: EMPLOYEE, MANAGER, PROCUREMENT, ADMIN
+  department String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  createdPRs      PR[]      @relation("CreatedBy")
+  approvedPRs     PR[]      @relation("ApprovedBy")
+  createdPOs      PO[]      @relation("CreatedBy")
+  
+  @@map("users")
+}
+
+model Supplier {
+  id          String   @id @default(uuid())
+  code        String   @unique
+  name        String
+  email       String?
+  phone       String?
+  address     String?
+  taxId       String?
+  contactPerson String?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  purchaseOrders PO[]
+
+  @@map("suppliers")
+}
+
+model Item {
+  id          String   @id @default(uuid())
+  code        String   @unique
+  name        String
+  description String?
+  unit        String   // หน่วย เช่น ชิ้น, กล่อง, กิโลกรัม
+  category    String?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  prItems PRItem[]
+  poItems POItem[]
+
+  @@map("items")
+}
+
+model PR {
+  id              String   @id @default(uuid())
+  prNumber        String   @unique // PR-2024-001
+  createdById     String
+  approvedById    String?
+  status          String   @default("DRAFT") // PRStatus: DRAFT, PENDING_APPROVAL, APPROVED, REJECTED, CANCELLED
+  purpose         String?  // วัตถุประสงค์การขอซื้อ
+  requestDate     DateTime @default(now())
+  requiredDate    DateTime? // วันที่ต้องการสินค้า
+  approvalDate    DateTime?
+  rejectionReason String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  createdBy   User   @relation("CreatedBy", fields: [createdById], references: [id])
+  approvedBy  User?  @relation("ApprovedBy", fields: [approvedById], references: [id])
+  items       PRItem[]
+  purchaseOrders PO[]
+
+  @@map("prs")
+}
+
+model PRItem {
+  id          String   @id @default(uuid())
+  prId        String
+  itemId      String
+  quantity    Float
+  unitPrice   Float?   // ราคาต่อหน่วย (ถ้ามี)
+  totalPrice  Float    // จำนวนเงินรวม
+  description String?
+  createdAt   DateTime @default(now())
+
+  pr   PR   @relation(fields: [prId], references: [id], onDelete: Cascade)
+  item Item @relation(fields: [itemId], references: [id])
+
+  @@unique([prId, itemId])
+  @@map("pr_items")
+}
+
+model PO {
+  id              String   @id @default(uuid())
+  poNumber        String   @unique // PO-2024-001
+  prId            String?  // เชื่อมโยงกับ PR
+  supplierId      String
+  createdById     String
+  status          String   @default("DRAFT") // POStatus: DRAFT, SENT, ACCEPTED, REJECTED, CANCELLED, COMPLETED
+  orderDate       DateTime @default(now())
+  expectedDate    DateTime? // วันที่คาดว่าจะได้รับสินค้า
+  deliveryAddress String?
+  terms           String?  // เงื่อนไขการชำระเงิน
+  notes           String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  pr         PR?      @relation(fields: [prId], references: [id])
+  supplier   Supplier @relation(fields: [supplierId], references: [id])
+  createdBy  User     @relation("CreatedBy", fields: [createdById], references: [id])
+  items      POItem[]
+
+  @@map("pos")
+}
+
+model POItem {
+  id          String   @id @default(uuid())
+  poId        String
+  itemId      String
+  quantity    Float
+  unitPrice   Float
+  totalPrice  Float
+  description String?
+  createdAt   DateTime @default(now())
+
+  po   PO   @relation(fields: [poId], references: [id], onDelete: Cascade)
+  item Item @relation(fields: [itemId], references: [id])
+
+  @@unique([poId, itemId])
+  @@map("po_items")
+}
+
