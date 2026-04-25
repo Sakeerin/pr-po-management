@@ -1,191 +1,234 @@
 import express from 'express';
-import { PrismaClient } from '@prisma/client';
-import { authenticate, AuthRequest } from '../middleware/auth.middleware.js';
-import { authorize } from '../middleware/auth.middleware.js';
+import { z } from 'zod';
+import { Prisma } from '@prisma/client';
+import { authenticate, authorize, AuthRequest } from '../middleware/auth.middleware.js';
+import { prisma } from '../lib/prisma.js';
+import { validate } from '../lib/validate.js';
+import { asyncHandler } from '../lib/asyncHandler.js';
 
 const router = express.Router();
-const prisma = new PrismaClient();
 
-// Generate PO Number
-const generatePONumber = async (): Promise<string> => {
+// ── Zod Schemas ─────────────────────────────────────────────────────────────
+
+const poItemSchema = z.object({
+  itemId: z.string().min(1, 'itemId is required'),
+  quantity: z.number().positive('quantity must be positive'),
+  unitPrice: z.number().nonnegative('unitPrice must be non-negative'),
+  totalPrice: z.number().nonnegative('totalPrice must be non-negative'),
+  description: z.string().optional(),
+});
+
+const createPOSchema = z.object({
+  prId: z.string().optional(),
+  supplierId: z.string().min(1, 'supplierId is required'),
+  expectedDate: z.string().optional(),
+  deliveryAddress: z.string().optional(),
+  terms: z.string().optional(),
+  notes: z.string().optional(),
+  items: z.array(poItemSchema).min(1, 'At least one item is required'),
+});
+
+const updatePOSchema = z.object({
+  supplierId: z.string().optional(),
+  expectedDate: z.string().optional(),
+  deliveryAddress: z.string().optional(),
+  terms: z.string().optional(),
+  notes: z.string().optional(),
+  items: z.array(poItemSchema).min(1).optional(),
+  status: z.string().optional(),
+});
+
+const acceptActionSchema = z.object({
+  action: z.enum(['accept', 'reject'], {
+    errorMap: () => ({ message: 'action must be "accept" or "reject"' }),
+  }),
+});
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+
+// Generates a unique PO number atomically within a transaction.
+const generatePONumber = async (tx: Prisma.TransactionClient): Promise<string> => {
   const year = new Date().getFullYear();
-  const count = await prisma.pO.count({
-    where: {
-      poNumber: {
-        startsWith: `PO-${year}-`
-      }
-    }
+  const prefix = `PO-${year}-`;
+  const last = await tx.pO.findFirst({
+    where: { poNumber: { startsWith: prefix } },
+    orderBy: { poNumber: 'desc' },
+    select: { poNumber: true },
   });
-  return `PO-${year}-${String(count + 1).padStart(4, '0')}`;
+  const next = last ? parseInt(last.poNumber.slice(prefix.length), 10) + 1 : 1;
+  return `${prefix}${String(next).padStart(4, '0')}`;
 };
 
+// ── Routes ───────────────────────────────────────────────────────────────────
+
 // Get all POs
-router.get('/', authenticate, async (req, res) => {
-  try {
-    const { status, supplierId, prId } = req.query;
-    
-    const where: any = {};
-    if (status) where.status = status;
-    if (supplierId) where.supplierId = supplierId;
-    if (prId) where.prId = prId;
+router.get('/', authenticate, asyncHandler(async (req: AuthRequest, res) => {
+  const { status, supplierId, prId } = req.query;
+  const where: any = {};
 
-    const pos = await prisma.pO.findMany({
-      where,
-      include: {
-        supplier: { select: { id: true, name: true, code: true } },
-        createdBy: { select: { id: true, name: true, email: true } },
-        pr: { select: { id: true, prNumber: true, status: true } },
-        items: {
-          include: {
-            item: true
-          }
-        }
-      },
-      orderBy: { createdAt: 'desc' }
-    });
+  if (status) where.status = status;
+  if (supplierId) where.supplierId = supplierId;
+  if (prId) where.prId = prId;
 
-    res.json(pos);
-  } catch (error: any) {
-    res.status(500).json({ message: error.message });
+  // EMPLOYEE sees only POs linked to their own PRs
+  if (req.userRole === 'EMPLOYEE') {
+    where.pr = { createdById: req.userId };
   }
-});
+
+  const pos = await prisma.pO.findMany({
+    where,
+    include: {
+      supplier: { select: { id: true, name: true, code: true } },
+      createdBy: { select: { id: true, name: true, email: true } },
+      pr: { select: { id: true, prNumber: true, status: true } },
+      items: { include: { item: true } },
+    },
+    orderBy: { createdAt: 'desc' },
+  });
+
+  res.json(pos);
+}));
 
 // Get single PO
-router.get('/:id', authenticate, async (req, res) => {
-  try {
-    const po = await prisma.pO.findUnique({
-      where: { id: req.params.id },
-      include: {
-        supplier: true,
-        createdBy: { select: { id: true, name: true, email: true } },
-        pr: {
-          include: {
-            createdBy: { select: { id: true, name: true } },
-            items: { include: { item: true } }
-          }
+router.get('/:id', authenticate, asyncHandler(async (req: AuthRequest, res) => {
+  const po = await prisma.pO.findUnique({
+    where: { id: req.params.id },
+    include: {
+      supplier: true,
+      createdBy: { select: { id: true, name: true, email: true } },
+      pr: {
+        include: {
+          createdBy: { select: { id: true, name: true } },
+          items: { include: { item: true } },
         },
-        items: {
-          include: {
-            item: true
-          }
-        }
-      }
-    });
+      },
+      items: { include: { item: true } },
+    },
+  });
 
-    if (!po) {
-      return res.status(404).json({ message: 'PO not found' });
-    }
-
-    res.json(po);
-  } catch (error: any) {
-    res.status(500).json({ message: error.message });
+  if (!po) {
+    return res.status(404).json({ message: 'PO not found' });
   }
-});
+
+  // EMPLOYEE can only view POs linked to their own PRs
+  if (req.userRole === 'EMPLOYEE') {
+    const ownerId = po.pr?.createdBy?.id ?? po.createdById;
+    if (ownerId !== req.userId) {
+      return res.status(403).json({ message: 'Access denied' });
+    }
+  }
+
+  res.json(po);
+}));
 
 // Create PO
-router.post('/', authenticate, authorize('PROCUREMENT', 'ADMIN'), async (req: AuthRequest, res) => {
-  try {
+router.post(
+  '/',
+  authenticate,
+  authorize('PROCUREMENT', 'ADMIN'),
+  validate(createPOSchema),
+  asyncHandler(async (req: AuthRequest, res) => {
     const { prId, supplierId, expectedDate, deliveryAddress, terms, notes, items } = req.body;
 
-    const poNumber = await generatePONumber();
-
-    const po = await prisma.pO.create({
-      data: {
-        poNumber,
-        prId: prId || null,
-        supplierId,
-        createdById: req.userId!,
-        expectedDate: expectedDate ? new Date(expectedDate) : null,
-        deliveryAddress,
-        terms,
-        notes,
-        status: 'DRAFT',
-        items: {
-          create: items.map((item: any) => ({
-            itemId: item.itemId,
-            quantity: item.quantity,
-            unitPrice: item.unitPrice,
-            totalPrice: item.totalPrice,
-            description: item.description || null
-          }))
-        }
-      },
-      include: {
-        supplier: true,
-        createdBy: { select: { id: true, name: true, email: true } },
-        pr: { select: { id: true, prNumber: true } },
-        items: { include: { item: true } }
-      }
+    const po = await prisma.$transaction(async (tx) => {
+      const poNumber = await generatePONumber(tx);
+      return tx.pO.create({
+        data: {
+          poNumber,
+          prId: prId ?? null,
+          supplierId,
+          createdById: req.userId!,
+          expectedDate: expectedDate ? new Date(expectedDate) : null,
+          deliveryAddress,
+          terms,
+          notes,
+          status: 'DRAFT',
+          items: {
+            create: items.map((item: any) => ({
+              itemId: item.itemId,
+              quantity: item.quantity,
+              unitPrice: item.unitPrice,
+              totalPrice: item.totalPrice,
+              description: item.description ?? null,
+            })),
+          },
+        },
+        include: {
+          supplier: true,
+          createdBy: { select: { id: true, name: true, email: true } },
+          pr: { select: { id: true, prNumber: true } },
+          items: { include: { item: true } },
+        },
+      });
     });
 
     res.status(201).json(po);
-  } catch (error: any) {
-    res.status(500).json({ message: error.message });
-  }
-});
+  }),
+);
 
 // Update PO
-router.put('/:id', authenticate, authorize('PROCUREMENT', 'ADMIN'), async (req, res) => {
-  try {
+router.put(
+  '/:id',
+  authenticate,
+  authorize('PROCUREMENT', 'ADMIN'),
+  validate(updatePOSchema),
+  asyncHandler(async (req: AuthRequest, res) => {
     const { supplierId, expectedDate, deliveryAddress, terms, notes, items, status } = req.body;
     const poId = req.params.id;
 
-    const existingPO = await prisma.pO.findUnique({
-      where: { id: poId }
-    });
-
+    const existingPO = await prisma.pO.findUnique({ where: { id: poId } });
     if (!existingPO) {
       return res.status(404).json({ message: 'PO not found' });
     }
 
-    // Can only edit if status is DRAFT
     if (existingPO.status !== 'DRAFT' && status !== existingPO.status) {
       return res.status(400).json({ message: 'Cannot edit PO that is not in DRAFT status' });
     }
 
-    // Delete existing items and create new ones
-    await prisma.pOItem.deleteMany({ where: { poId } });
+    const updateData: any = {
+      supplierId: supplierId ?? existingPO.supplierId,
+      expectedDate: expectedDate ? new Date(expectedDate) : existingPO.expectedDate,
+      deliveryAddress: deliveryAddress !== undefined ? deliveryAddress : existingPO.deliveryAddress,
+      terms: terms !== undefined ? terms : existingPO.terms,
+      notes: notes !== undefined ? notes : existingPO.notes,
+      status: status ?? existingPO.status,
+    };
+
+    if (items) {
+      await prisma.pOItem.deleteMany({ where: { poId } });
+      updateData.items = {
+        create: items.map((item: any) => ({
+          itemId: item.itemId,
+          quantity: item.quantity,
+          unitPrice: item.unitPrice,
+          totalPrice: item.totalPrice,
+          description: item.description ?? null,
+        })),
+      };
+    }
 
     const po = await prisma.pO.update({
       where: { id: poId },
-      data: {
-        supplierId: supplierId || existingPO.supplierId,
-        expectedDate: expectedDate ? new Date(expectedDate) : existingPO.expectedDate,
-        deliveryAddress: deliveryAddress !== undefined ? deliveryAddress : existingPO.deliveryAddress,
-        terms: terms !== undefined ? terms : existingPO.terms,
-        notes: notes !== undefined ? notes : existingPO.notes,
-        status: status || existingPO.status,
-        items: {
-          create: items.map((item: any) => ({
-            itemId: item.itemId,
-            quantity: item.quantity,
-            unitPrice: item.unitPrice,
-            totalPrice: item.totalPrice,
-            description: item.description || null
-          }))
-        }
-      },
+      data: updateData,
       include: {
         supplier: true,
         createdBy: { select: { id: true, name: true, email: true } },
         pr: { select: { id: true, prNumber: true } },
-        items: { include: { item: true } }
-      }
+        items: { include: { item: true } },
+      },
     });
 
     res.json(po);
-  } catch (error: any) {
-    res.status(500).json({ message: error.message });
-  }
-});
+  }),
+);
 
 // Send PO to supplier
-router.post('/:id/send', authenticate, authorize('PROCUREMENT', 'ADMIN'), async (req, res) => {
-  try {
-    const po = await prisma.pO.findUnique({
-      where: { id: req.params.id }
-    });
-
+router.post(
+  '/:id/send',
+  authenticate,
+  authorize('PROCUREMENT', 'ADMIN'),
+  asyncHandler(async (req, res) => {
+    const po = await prisma.pO.findUnique({ where: { id: req.params.id } });
     if (!po) {
       return res.status(404).json({ message: 'PO not found' });
     }
@@ -200,25 +243,24 @@ router.post('/:id/send', authenticate, authorize('PROCUREMENT', 'ADMIN'), async 
       include: {
         supplier: true,
         createdBy: { select: { id: true, name: true, email: true } },
-        items: { include: { item: true } }
-      }
+        items: { include: { item: true } },
+      },
     });
 
     res.json(updatedPO);
-  } catch (error: any) {
-    res.status(500).json({ message: error.message });
-  }
-});
+  }),
+);
 
-// Accept/Reject PO (simulating supplier acceptance)
-router.post('/:id/accept', authenticate, authorize('PROCUREMENT', 'ADMIN'), async (req, res) => {
-  try {
-    const { action } = req.body; // action: 'accept' or 'reject'
+// Accept / Reject PO (simulating supplier acceptance)
+router.post(
+  '/:id/accept',
+  authenticate,
+  authorize('PROCUREMENT', 'ADMIN'),
+  validate(acceptActionSchema),
+  asyncHandler(async (req, res) => {
+    const { action } = req.body;
 
-    const po = await prisma.pO.findUnique({
-      where: { id: req.params.id }
-    });
-
+    const po = await prisma.pO.findUnique({ where: { id: req.params.id } });
     if (!po) {
       return res.status(404).json({ message: 'PO not found' });
     }
@@ -229,21 +271,16 @@ router.post('/:id/accept', authenticate, authorize('PROCUREMENT', 'ADMIN'), asyn
 
     const updatedPO = await prisma.pO.update({
       where: { id: req.params.id },
-      data: {
-        status: action === 'accept' ? 'ACCEPTED' : 'REJECTED'
-      },
+      data: { status: action === 'accept' ? 'ACCEPTED' : 'REJECTED' },
       include: {
         supplier: true,
         createdBy: { select: { id: true, name: true, email: true } },
-        items: { include: { item: true } }
-      }
+        items: { include: { item: true } },
+      },
     });
 
     res.json(updatedPO);
-  } catch (error: any) {
-    res.status(500).json({ message: error.message });
-  }
-});
+  }),
+);
 
 export default router;
-

@@ -1,7 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
-import { PrismaClient } from '@prisma/client';
+import { prisma } from './lib/prisma.js';
 import prRoutes from './routes/pr.routes.js';
 import poRoutes from './routes/po.routes.js';
 import supplierRoutes from './routes/supplier.routes.js';
@@ -12,11 +12,30 @@ import dashboardRoutes from './routes/dashboard.routes.js';
 
 dotenv.config();
 
-const app = express();
-const prisma = new PrismaClient();
-const PORT = process.env.PORT || 3001;
+// Fail fast on missing critical environment variables
+if (!process.env.JWT_SECRET) {
+  console.error('FATAL: JWT_SECRET environment variable is not set. Server will not start.');
+  process.exit(1);
+}
 
-app.use(cors());
+const app = express();
+const PORT = Number(process.env.PORT) || 3001;
+
+const allowedOrigins = process.env.ALLOWED_ORIGINS
+  ? process.env.ALLOWED_ORIGINS.split(',').map((o) => o.trim())
+  : ['http://localhost:3000'];
+
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      // Allow requests with no origin (mobile apps, curl, server-to-server)
+      if (!origin) return callback(null, true);
+      if (allowedOrigins.includes(origin)) return callback(null, true);
+      callback(new Error(`Origin ${origin} not allowed by CORS`));
+    },
+    credentials: true,
+  })
+);
 app.use(express.json());
 
 // Routes
@@ -33,12 +52,25 @@ app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', message: 'PR-PO Management API is running' });
 });
 
-// Error handling middleware
-app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
-  console.error(err.stack);
-  res.status(err.status || 500).json({
-    message: err.message || 'Internal Server Error',
-    ...(process.env.NODE_ENV === 'development' && { stack: err.stack })
+// Global error handler — catches all errors forwarded via next(err)
+app.use((err: any, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  // Prisma known error codes
+  if (err?.code === 'P2002') {
+    return res.status(409).json({ message: 'A record with that value already exists.' });
+  }
+  if (err?.code === 'P2025') {
+    return res.status(404).json({ message: 'Record not found.' });
+  }
+  if (err?.code === 'P2003') {
+    return res.status(409).json({
+      message: 'Cannot complete operation: a referenced record is missing or has dependent records.',
+    });
+  }
+
+  console.error(err);
+  res.status(err?.status || 500).json({
+    message: err?.message || 'Internal Server Error',
+    ...(process.env.NODE_ENV === 'development' && { stack: err?.stack }),
   });
 });
 
